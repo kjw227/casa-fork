@@ -1,3 +1,4 @@
+import re
 import time
 import torch
 import xgrammar
@@ -27,13 +28,15 @@ class OracleLogitsProcessor(LogitsProcessor):
         grammar_constraint,
         device: torch.device,
         learn_level: int = 3,
-        constrain_first: bool = False
+        constrain_first: bool = False,
+        reject_patterns: Optional[list[re.Pattern]] = None,
     ):
         self.tokenizer = tokenizer
         self.grammar_constraint = grammar_constraint
         self.learn_level = learn_level
         self.constrain_first = constrain_first
         self.device = device
+        self.reject_patterns = reject_patterns or []
         
         self.oracle_trie = Trie()
         self.current_index: Optional[int] = None
@@ -72,7 +75,14 @@ class OracleLogitsProcessor(LogitsProcessor):
         if self.learn_level != 1:
             if not self.grammar_constraint.try_advance_token_ids(self.generated_tokens):
                 self._generation_failed()
-        
+
+        # Check negative regex patterns against generated prefix
+        if self.reject_patterns and len(self.generated_tokens) > 0:
+            text = self.tokenizer.decode(self.generated_tokens.tolist(), skip_special_tokens=True)
+            for pattern in self.reject_patterns:
+                if pattern.search(text):
+                    self._generation_failed()
+
         # Enter appropriate trie node (possibly creating it)
         if not is_root:
             assert len(self.generated_tokens) == self.oracle_node_depth + 1
@@ -148,11 +158,18 @@ class OracleLogitsProcessor(LogitsProcessor):
         """
         self._set_generated_tokens(input_ids)
         assert len(self.generated_tokens) == self.oracle_node_depth + 1
-        
+
         # Advance the parser
         if not self.grammar_constraint.try_advance_token_ids(self.generated_tokens):
             self._generation_failed()
-        
+
+        # Final check of negative regex patterns
+        if self.reject_patterns:
+            text = self.tokenizer.decode(self.generated_tokens.tolist(), skip_special_tokens=True)
+            for pattern in self.reject_patterns:
+                if pattern.search(text):
+                    self._generation_failed()
+
         # Check for proper termination
         if self.generated_tokens[-1] != self.tokenizer.eos_token_id:
             if not self.grammar_constraint.ll_matcher.is_accepting():

@@ -1,3 +1,4 @@
+import re
 import time
 from typing import List, Optional
 import torch
@@ -18,19 +19,22 @@ class RS(BaseSampler):
     Basic rejection sampling without learning from rejected samples.
     """
     
-    def __init__(self, llm, grammar, max_new_tokens: int = 512, verbose: bool = False):
+    def __init__(self, llm, grammar, max_new_tokens: int = 512, verbose: bool = False,
+                 reject_patterns: Optional[List[re.Pattern]] = None):
         """Initialize RS sampler.
-        
+
         Args:
             llm: LLM instance.
             grammar: Grammar instance.
             max_new_tokens: Maximum tokens to generate.
             verbose: If True, display progress visualization.
+            reject_patterns: Compiled regex patterns for rejection-based negative constraints.
         """
         super().__init__(llm, grammar, max_new_tokens)
         self.learn_level = 0
         self.constrain_first = False
         self.verbose = verbose
+        self.reject_patterns = reject_patterns or []
         
     def _filter_generated_text(self, generated_ids):
         if generated_ids[0][-1] == self.llm.tokenizer.eos_token_id:
@@ -60,6 +64,7 @@ class RS(BaseSampler):
             device=self.llm.device,
             learn_level=self.learn_level,
             constrain_first=self.constrain_first,
+            reject_patterns=self.reject_patterns,
         )
         for sample_idx in range(n_samples):
             n_attempts = 0
@@ -162,37 +167,40 @@ class RS(BaseSampler):
 
 class ARS(RS):
     """Adaptive Rejection Sampling (ARS).
-    
+
     Learns from rejected samples to improve efficiency.
     """
-    
-    def __init__(self, llm, grammar, max_new_tokens: int = 512, verbose: bool = False):
+
+    def __init__(self, llm, grammar, max_new_tokens: int = 512, verbose: bool = False,
+                 reject_patterns: Optional[List[re.Pattern]] = None):
         """Initialize ARS sampler."""
-        super().__init__(llm, grammar, max_new_tokens, verbose)
+        super().__init__(llm, grammar, max_new_tokens, verbose, reject_patterns)
         self.learn_level = 2
 
 
 class RSFT(RS):
     """Rejection Sampling with constrained First Token (RSFT).
-    
+
     Constrains the first token to valid grammar tokens.
     """
-    
-    def __init__(self, llm, grammar, max_new_tokens: int = 512, verbose: bool = False):
+
+    def __init__(self, llm, grammar, max_new_tokens: int = 512, verbose: bool = False,
+                 reject_patterns: Optional[List[re.Pattern]] = None):
         """Initialize RSFT sampler."""
-        super().__init__(llm, grammar, max_new_tokens, verbose)
+        super().__init__(llm, grammar, max_new_tokens, verbose, reject_patterns)
         self.learn_level = 0
         self.constrain_first = True
 
 
 class CARS(RS):
     """Constrained Adaptive Rejection Sampling (CARS).
-    
+
     Combines adaptive learning with first token constraints for optimal efficiency.
     """
-    
-    def __init__(self, llm, grammar, max_new_tokens: int = 512, verbose: bool = False):
+
+    def __init__(self, llm, grammar, max_new_tokens: int = 512, verbose: bool = False,
+                 reject_patterns: Optional[List[re.Pattern]] = None):
         """Initialize CARS sampler."""
-        super().__init__(llm, grammar, max_new_tokens, verbose)
+        super().__init__(llm, grammar, max_new_tokens, verbose, reject_patterns)
         self.learn_level = 3
         self.constrain_first = True
