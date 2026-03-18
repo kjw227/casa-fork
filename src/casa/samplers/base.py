@@ -24,6 +24,7 @@ class SamplingResult:
     constrained_logprob: Optional[float] = None
     success: bool = True
     attempts: int = 1
+    total_tokens_consumed: int = 0  # tokens across ALL attempts including rejected ones
 
 
 class BaseSampler(ABC):

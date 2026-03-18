@@ -81,6 +81,7 @@ class OracleLogitsProcessor(LogitsProcessor):
             text = self.tokenizer.decode(self.generated_tokens.tolist(), skip_special_tokens=True)
             for pattern in self.reject_patterns:
                 if pattern.search(text):
+                    print(f"  [regex-reject] /{pattern.pattern}/ matched at token {len(self.generated_tokens)}: ...{text[-60:]!r}")
                     self._generation_failed()
 
         # Enter appropriate trie node (possibly creating it)
@@ -163,7 +164,7 @@ class OracleLogitsProcessor(LogitsProcessor):
         if not self.grammar_constraint.try_advance_token_ids(self.generated_tokens):
             self._generation_failed()
 
-        # Final check of negative regex patterns
+        # Final check of negative patterns
         if self.reject_patterns:
             text = self.tokenizer.decode(self.generated_tokens.tolist(), skip_special_tokens=True)
             for pattern in self.reject_patterns:

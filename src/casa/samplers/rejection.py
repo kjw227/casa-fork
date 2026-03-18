@@ -68,23 +68,28 @@ class RS(BaseSampler):
         )
         for sample_idx in range(n_samples):
             n_attempts = 0
+            total_tokens_consumed = 0
             success = False
-            
+
             for attempt in range(max_attempts):
                 n_attempts += 1
-                
+
                 try:
                     result = self._generate_one(prompt_ids, logits_processor)
+                    total_tokens_consumed += len(result.token_ids)
                     result.n_attempts = n_attempts
+                    result.total_tokens_consumed = total_tokens_consumed
                     results.append(result)
                     print_progress(sample_idx + 1, n_samples, n_attempts, max_attempts, self.verbose, timeout=False)
-                    
+
                     success = True
-                    break 
-                    
+                    break
+
                 except ValueError:
-                    continue  # Try again for this sample
-            
+                    # Count tokens consumed by this rejected attempt
+                    total_tokens_consumed += len(logits_processor.generated_tokens)
+                    continue
+
             if not success:
                 print_progress(sample_idx + 1, n_samples, n_attempts, max_attempts, self.verbose, timeout=True)
 
