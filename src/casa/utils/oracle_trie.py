@@ -9,14 +9,16 @@ class TrieNode:
         parent: Parent node in the trie.
         children: Dictionary mapping token IDs to child nodes.
         raw_logprob: Raw log probabilities from the model for this node.
-        log_theta: Adjusted log probabilities after applying constraints.
+        grammar_log_theta: Cached grammar-mask adjustment for this prefix.
+        reject_log_theta: Persistent CARS adjustment learned from rejected subtrees.
     """
     
     def __init__(self, parent: Optional['TrieNode'] = None):
         self.parent = parent
         self.children: Dict[int, 'TrieNode'] = {}
         self.raw_logprob: Optional[torch.Tensor] = None
-        self.log_theta: Optional[torch.Tensor] = None
+        self.grammar_log_theta: Optional[torch.Tensor] = None
+        self.reject_log_theta: Optional[torch.Tensor] = None
     
     def create_child(self, token_id: int) -> 'TrieNode':
         """Create a child node for the given token ID.

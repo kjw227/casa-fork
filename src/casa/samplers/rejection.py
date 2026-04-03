@@ -1,26 +1,40 @@
 import re
-import time
-from typing import List, Optional
+from typing import Callable, List, Optional
+
 import torch
 from transformers import GenerationConfig
 from transformers.generation.logits_process import (
-    LogitsProcessorList,
     InfNanRemoveLogitsProcessor,
+    LogitsProcessorList,
 )
 
 from casa.samplers.base import BaseSampler, SamplingResult
-from casa.utils.oracle_logits_processor import OracleLogitsProcessor
-from casa.utils.scoring import get_seq_logprob_from_scores
 from casa.utils.helpers import print_progress
+from casa.utils.oracle_logits_processor import (
+    GrammarViolationError,
+    OracleLogitsProcessor,
+    OracleRejectionError,
+)
+from casa.utils.scoring import get_seq_logprob_from_scores
+
 
 class RS(BaseSampler):
     """Rejection Sampling (RS).
-    
+
     Basic rejection sampling without learning from rejected samples.
     """
-    
-    def __init__(self, llm, grammar, max_new_tokens: int = 512, verbose: bool = False,
-                 reject_patterns: Optional[List[re.Pattern]] = None):
+
+    def __init__(
+        self,
+        llm,
+        grammar,
+        max_new_tokens: int = 512,
+        verbose: bool = False,
+        reject_patterns: Optional[List[re.Pattern]] = None,
+        reject_callback: Optional[Callable[[str], bool]] = None,
+        ban_accepted_samples: bool = False,
+        stop_strings: Optional[List[str]] = None,
+    ):
         """Initialize RS sampler.
 
         Args:
@@ -29,137 +43,172 @@ class RS(BaseSampler):
             max_new_tokens: Maximum tokens to generate.
             verbose: If True, display progress visualization.
             reject_patterns: Compiled regex patterns for rejection-based negative constraints.
+            reject_callback: Generic prefix rejection oracle.
+            ban_accepted_samples: If True, mark accepted terminal paths as -inf in the trie.
         """
         super().__init__(llm, grammar, max_new_tokens)
         self.learn_level = 0
         self.constrain_first = False
         self.verbose = verbose
         self.reject_patterns = reject_patterns or []
-        
-    def _filter_generated_text(self, generated_ids):
-        if generated_ids[0][-1] == self.llm.tokenizer.eos_token_id:
-            return self.llm.tokenizer.decode(generated_ids[0][:-1])
-        return self.llm.tokenizer.decode(generated_ids[0])
-    
-    def sample(
-        self,
-        prompt: str,
-        n_samples: int = 1,
-        max_attempts: int = 100,
-    ) -> List[SamplingResult]:
-        """Generate samples using rejection sampling.
-        
-        Args:
-            prompt: Input prompt.
-            n_samples: Number of successful samples to generate.
-            max_attempts: Maximum attempts per sample.
-        """
-        prompt_ids = self._encode_prompt(prompt)
-        results = []
-        
-        # Initialize logits processor
-        logits_processor = OracleLogitsProcessor(
+        self.reject_callback = reject_callback
+        self.ban_accepted_samples = ban_accepted_samples
+        self.stop_strings = stop_strings
+        self._prompt_signature: Optional[tuple[int, ...]] = None
+        eos_token_id = getattr(self.llm.model.generation_config, "eos_token_id", None)
+        if eos_token_id is None:
+            self.eos_token_ids = [self.llm.tokenizer.eos_token_id]
+        elif isinstance(eos_token_id, int):
+            self.eos_token_ids = [eos_token_id]
+        else:
+            self.eos_token_ids = list(eos_token_id)
+        self.extra_eos_ids = [
+            eid for eid in self.eos_token_ids if eid != self.llm.tokenizer.eos_token_id
+        ]
+        self.logits_processor = OracleLogitsProcessor(
             tokenizer=self.llm.tokenizer,
             grammar_constraint=self.grammar.recognizer,
             device=self.llm.device,
             learn_level=self.learn_level,
             constrain_first=self.constrain_first,
             reject_patterns=self.reject_patterns,
+            reject_callback=self.reject_callback,
+            ban_accepted_samples=self.ban_accepted_samples,
+            extra_eos_ids=self.extra_eos_ids,
         )
-        for sample_idx in range(n_samples):
-            n_attempts = 0
-            total_tokens_consumed = 0
-            success = False
 
-            for attempt in range(max_attempts):
-                n_attempts += 1
+    def _filter_generated_text(self, generated_ids):
+        token_ids = generated_ids[0].tolist()
+        while token_ids and token_ids[-1] in self.eos_token_ids:
+            token_ids.pop()
+        return self.llm.tokenizer.decode(token_ids, skip_special_tokens=True)
 
-                try:
-                    result = self._generate_one(prompt_ids, logits_processor)
-                    total_tokens_consumed += len(result.token_ids)
-                    result.n_attempts = n_attempts
-                    result.total_tokens_consumed = total_tokens_consumed
-                    results.append(result)
-                    print_progress(sample_idx + 1, n_samples, n_attempts, max_attempts, self.verbose, timeout=False)
+    @staticmethod
+    def _prompt_ids_signature(prompt_ids: torch.Tensor) -> tuple[int, ...]:
+        if prompt_ids.ndim != 2 or prompt_ids.size(0) != 1:
+            raise ValueError("prompt_ids must have shape (1, sequence_length)")
+        return tuple(prompt_ids.detach().cpu().reshape(-1).tolist())
 
-                    success = True
-                    break
+    def _bind_prompt(self, prompt_ids: torch.Tensor) -> None:
+        signature = self._prompt_ids_signature(prompt_ids)
+        if self._prompt_signature is None:
+            self._prompt_signature = signature
+            return
+        if signature != self._prompt_signature:
+            raise ValueError(
+                "A rejection sampler instance is bound to one fixed prompt. "
+                "Create a new sampler/session when the prompt changes."
+            )
 
-                except ValueError:
-                    # Count tokens consumed by this rejected attempt
-                    total_tokens_consumed += len(logits_processor.generated_tokens)
-                    continue
-
-            if not success:
-                print_progress(sample_idx + 1, n_samples, n_attempts, max_attempts, self.verbose, timeout=True)
-
-        
-        return results
-        
-    def _generate_one(
+    def sample(
         self,
-        prompt_ids: torch.Tensor,
-        logits_processor: OracleLogitsProcessor,
+        prompt: str,
+        n_samples: int = 1,
+        max_attempts: int = 100,
+    ) -> List[SamplingResult]:
+        """Generate samples using rejection sampling."""
+        prompt_ids = self._encode_prompt(prompt)
+        results = []
+
+        for sample_idx in range(n_samples):
+            result = self.sample_one(prompt_ids=prompt_ids, max_attempts=max_attempts)
+            print_progress(
+                sample_idx + 1,
+                n_samples,
+                result.n_attempts,
+                max_attempts,
+                self.verbose,
+                timeout=not result.success,
+            )
+            if result.success:
+                results.append(result)
+
+        return results
+
+    def sample_one(
+        self,
+        prompt: Optional[str] = None,
+        prompt_ids: Optional[torch.Tensor] = None,
+        max_attempts: int = 100,
     ) -> SamplingResult:
-        """Generate a single sample.
-        
-        Args:
-            prompt_ids: Encoded prompt.
-            logits_processor: Logits processor for constraints.
-            
-        Returns:
-            Sampling result.
-            
-        Raises:
-            ValueError: If sample violates constraints.
-        """
+        """Generate one sample while preserving trie state across calls."""
+        if prompt_ids is None:
+            if prompt is None:
+                raise ValueError("sample_one requires either prompt or prompt_ids")
+            prompt_ids = self._encode_prompt(prompt)
+        self._bind_prompt(prompt_ids)
+
+        n_attempts = 0
+        total_tokens_consumed = 0
+        while n_attempts < max_attempts:
+            n_attempts += 1
+            try:
+                result = self._generate_one(prompt_ids)
+                total_tokens_consumed += len(result.token_ids)
+                result.n_attempts = n_attempts
+                result.total_tokens_consumed = total_tokens_consumed
+                return result
+            except (GrammarViolationError, OracleRejectionError):
+                generated_tokens = self.logits_processor.generated_tokens
+                total_tokens_consumed += len(generated_tokens) if generated_tokens is not None else 0
+
+        return SamplingResult(
+            tokens=[],
+            token_ids=[],
+            text="",
+            raw_logprob=float("-inf"),
+            constrained_logprob=None,
+            success=False,
+            n_attempts=n_attempts,
+            total_tokens_consumed=total_tokens_consumed,
+        )
+
+    def _generate_one(self, prompt_ids: torch.Tensor) -> SamplingResult:
+        """Generate a single sample."""
         generation_config = GenerationConfig(
             max_new_tokens=self.max_new_tokens,
             num_return_sequences=1,
             do_sample=True,
-            eos_token_id=self.llm.tokenizer.eos_token_id,
+            eos_token_id=self.eos_token_ids,
             pad_token_id=self.llm.tokenizer.eos_token_id,
             return_dict_in_generate=True,
             output_scores=True,
             top_k=None,
+            stop_strings=self.stop_strings,
         )
-        
-        logits_processor.reset()
+
+        self.logits_processor.reset()
         logits_processor_list = LogitsProcessorList([
-            logits_processor,
+            self.logits_processor,
             InfNanRemoveLogitsProcessor(),
         ])
-        
+
         attention_mask = torch.ones_like(prompt_ids)
-        
+
         output = self.llm.model.generate(
             prompt_ids,
-            attention_mask=attention_mask, 
+            attention_mask=attention_mask,
             generation_config=generation_config,
             tokenizer=self.llm.tokenizer,
             logits_processor=logits_processor_list,
         )
-        
+
         output_ids = output.sequences
-        raw_logprob = logits_processor.generation_ended(output_ids)
-        
-        # Extract generated tokens (excluding prompt)
+        raw_logprob = self.logits_processor.generation_ended(output_ids)
+
         generated_ids = output_ids[:, prompt_ids.shape[1]:]
         output_scores = torch.stack(output.scores, dim=1)
-        
-        # Calculate constrained log probability
+
         constrained_logprob = get_seq_logprob_from_scores(
             output_scores,
             generated_ids,
-            self.llm.tokenizer.eos_token_id,
+            self.eos_token_ids,
         ).item()
-        
-        # Prepare result
+
         token_ids = generated_ids[0].tolist()
         tokens = [self.llm.tokenizer.decode([tid]) for tid in token_ids]
-        
         text = self._filter_generated_text(generated_ids)
-        
+
         return SamplingResult(
             tokens=tokens,
             token_ids=token_ids,
@@ -171,41 +220,88 @@ class RS(BaseSampler):
 
 
 class ARS(RS):
-    """Adaptive Rejection Sampling (ARS).
+    """Adaptive Rejection Sampling (ARS)."""
 
-    Learns from rejected samples to improve efficiency.
-    """
-
-    def __init__(self, llm, grammar, max_new_tokens: int = 512, verbose: bool = False,
-                 reject_patterns: Optional[List[re.Pattern]] = None):
-        """Initialize ARS sampler."""
-        super().__init__(llm, grammar, max_new_tokens, verbose, reject_patterns)
+    def __init__(
+        self,
+        llm,
+        grammar,
+        max_new_tokens: int = 512,
+        verbose: bool = False,
+        reject_patterns: Optional[List[re.Pattern]] = None,
+        reject_callback: Optional[Callable[[str], bool]] = None,
+        ban_accepted_samples: bool = False,
+        stop_strings: Optional[List[str]] = None,
+    ):
+        super().__init__(
+            llm,
+            grammar,
+            max_new_tokens,
+            verbose,
+            reject_patterns,
+            reject_callback,
+            ban_accepted_samples,
+            stop_strings,
+        )
         self.learn_level = 2
+        self.logits_processor.learn_level = self.learn_level
 
 
 class RSFT(RS):
-    """Rejection Sampling with constrained First Token (RSFT).
+    """Rejection Sampling with constrained first token."""
 
-    Constrains the first token to valid grammar tokens.
-    """
-
-    def __init__(self, llm, grammar, max_new_tokens: int = 512, verbose: bool = False,
-                 reject_patterns: Optional[List[re.Pattern]] = None):
-        """Initialize RSFT sampler."""
-        super().__init__(llm, grammar, max_new_tokens, verbose, reject_patterns)
+    def __init__(
+        self,
+        llm,
+        grammar,
+        max_new_tokens: int = 512,
+        verbose: bool = False,
+        reject_patterns: Optional[List[re.Pattern]] = None,
+        reject_callback: Optional[Callable[[str], bool]] = None,
+        ban_accepted_samples: bool = False,
+        stop_strings: Optional[List[str]] = None,
+    ):
+        super().__init__(
+            llm,
+            grammar,
+            max_new_tokens,
+            verbose,
+            reject_patterns,
+            reject_callback,
+            ban_accepted_samples,
+            stop_strings,
+        )
         self.learn_level = 0
         self.constrain_first = True
+        self.logits_processor.learn_level = self.learn_level
+        self.logits_processor.constrain_first = self.constrain_first
 
 
 class CARS(RS):
-    """Constrained Adaptive Rejection Sampling (CARS).
+    """Constrained Adaptive Rejection Sampling (CARS)."""
 
-    Combines adaptive learning with first token constraints for optimal efficiency.
-    """
-
-    def __init__(self, llm, grammar, max_new_tokens: int = 512, verbose: bool = False,
-                 reject_patterns: Optional[List[re.Pattern]] = None):
-        """Initialize CARS sampler."""
-        super().__init__(llm, grammar, max_new_tokens, verbose, reject_patterns)
+    def __init__(
+        self,
+        llm,
+        grammar,
+        max_new_tokens: int = 512,
+        verbose: bool = False,
+        reject_patterns: Optional[List[re.Pattern]] = None,
+        reject_callback: Optional[Callable[[str], bool]] = None,
+        ban_accepted_samples: bool = False,
+        stop_strings: Optional[List[str]] = None,
+    ):
+        super().__init__(
+            llm,
+            grammar,
+            max_new_tokens,
+            verbose,
+            reject_patterns,
+            reject_callback,
+            ban_accepted_samples,
+            stop_strings,
+        )
         self.learn_level = 3
         self.constrain_first = True
+        self.logits_processor.learn_level = self.learn_level
+        self.logits_processor.constrain_first = self.constrain_first

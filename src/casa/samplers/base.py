@@ -23,7 +23,7 @@ class SamplingResult:
     raw_logprob: float
     constrained_logprob: Optional[float] = None
     success: bool = True
-    attempts: int = 1
+    n_attempts: int = 1
     total_tokens_consumed: int = 0  # tokens across ALL attempts including rejected ones
 
 
@@ -85,9 +85,19 @@ class BaseSampler(ABC):
             Encoded prompt tensor on model device.
         """
         formatted_prompt = self.llm.format_prompt(prompt)
-        prompt_ids = self.llm.tokenizer.encode(
-            formatted_prompt,
-            return_tensors="pt",
-            add_special_tokens=False,
-        ).to(self.llm.device)
+        # Match the main SmallLLM paths: non-chat prompts should use the
+        # tokenizer's normal special-token behavior (e.g. BOS for Llama
+        # instruct models). Chat-formatted prompts are already fully templated
+        # and should not receive an extra round of special-token injection.
+        if self.llm.is_chat_model:
+            prompt_ids = self.llm.tokenizer.encode(
+                formatted_prompt,
+                return_tensors="pt",
+                add_special_tokens=False,
+            ).to(self.llm.device)
+        else:
+            prompt_ids = self.llm.tokenizer(
+                formatted_prompt,
+                return_tensors="pt",
+            )["input_ids"].to(self.llm.device)
         return prompt_ids

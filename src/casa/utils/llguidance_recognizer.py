@@ -13,12 +13,14 @@ class LlguidanceTokenRecognizer:
         current_index: Current token position in sequence.
     """
     
-    def __init__(self, grammar_str: str, tokenizer):
+    def __init__(self, grammar_str: str, tokenizer, eos_token_ids=None):
         """Initialize recognizer.
         
         Args:
             grammar_str: Grammar specification string.
             tokenizer: HuggingFace tokenizer.
+            eos_token_ids: Optional iterable of EOS token ids accepted when the
+                grammar is already in an accepting state.
             
         Raises:
             ValueError: If grammar is invalid.
@@ -40,6 +42,9 @@ class LlguidanceTokenRecognizer:
         )
         
         self.current_index = 0
+        if eos_token_ids is None:
+            eos_token_ids = [self.ll_tokenizer.eos_token]
+        self.accepted_eos_token_ids = set(int(tid) for tid in eos_token_ids)
         self._grammar_bitmask = llguidance.torch.allocate_token_bitmask(
             1,
             self.ll_tokenizer.vocab_size,
@@ -63,10 +68,12 @@ class LlguidanceTokenRecognizer:
         consumed = self.ll_matcher.try_consume_tokens(new_tokens)
         
         # Handle EOS token special case
-        if (consumed == 0 and 
-            len(new_tokens) == 1 and 
-            new_tokens[0] == self.ll_tokenizer.eos_token and 
-            self.ll_matcher.is_accepting()):
+        if (
+            consumed == 0
+            and len(new_tokens) == 1
+            and new_tokens[0] in self.accepted_eos_token_ids
+            and self.ll_matcher.is_accepting()
+        ):
             consumed = 1
         
         self.current_index += consumed

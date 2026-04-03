@@ -12,7 +12,12 @@ class Grammar:
         recognizer: Underlying grammar recognizer.
     """
     
-    def __init__(self, grammar_str: str, tokenizer: PreTrainedTokenizer):
+    def __init__(
+        self,
+        grammar_str: str,
+        tokenizer: PreTrainedTokenizer,
+        eos_token_ids: Optional[list[int]] = None,
+    ):
         """Initialize grammar constraint.
         
         Args:
@@ -20,10 +25,19 @@ class Grammar:
             tokenizer: Tokenizer associated with the language model.
         """
         self.grammar_str = grammar_str
-        self.recognizer = LlguidanceTokenRecognizer(grammar_str, tokenizer)
+        self.recognizer = LlguidanceTokenRecognizer(
+            grammar_str,
+            tokenizer,
+            eos_token_ids=eos_token_ids,
+        )
     
     @classmethod
-    def from_file(cls, path: str, tokenizer: PreTrainedTokenizer) -> 'Grammar':
+    def from_file(
+        cls,
+        path: str,
+        tokenizer: PreTrainedTokenizer,
+        eos_token_ids: Optional[list[int]] = None,
+    ) -> 'Grammar':
         """Load grammar from file.
         
         Args:
@@ -35,10 +49,15 @@ class Grammar:
         """
         with open(path, 'r') as f:
             grammar_str = f.read()
-        return cls(grammar_str, tokenizer)
+        return cls(grammar_str, tokenizer, eos_token_ids=eos_token_ids)
     
     @classmethod
-    def from_string(cls, grammar_str: str, tokenizer: PreTrainedTokenizer) -> 'Grammar':
+    def from_string(
+        cls,
+        grammar_str: str,
+        tokenizer: PreTrainedTokenizer,
+        eos_token_ids: Optional[list[int]] = None,
+    ) -> 'Grammar':
         """Create grammar from string.
         
         Args:
@@ -48,7 +67,7 @@ class Grammar:
         Returns:
             Grammar instance.
         """
-        return cls(grammar_str, tokenizer)
+        return cls(grammar_str, tokenizer, eos_token_ids=eos_token_ids)
     
     def reset(self) -> None:
         """Reset the grammar recognizer state."""

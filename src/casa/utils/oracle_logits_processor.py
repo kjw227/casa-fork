@@ -2,10 +2,18 @@ import re
 import time
 import torch
 import xgrammar
-from typing import Optional
+from typing import Callable, Optional
 from transformers.generation.logits_process import LogitsProcessor
 
 from casa.utils.oracle_trie import Trie
+
+
+class GrammarViolationError(ValueError):
+    """Raised when generation violates the grammar recognizer."""
+
+
+class OracleRejectionError(ValueError):
+    """Raised when the learned rejection oracle rejects a prefix."""
 
 
 class OracleLogitsProcessor(LogitsProcessor):
@@ -30,6 +38,9 @@ class OracleLogitsProcessor(LogitsProcessor):
         learn_level: int = 3,
         constrain_first: bool = False,
         reject_patterns: Optional[list[re.Pattern]] = None,
+        reject_callback: Optional[Callable[[str], bool]] = None,
+        ban_accepted_samples: bool = False,
+        extra_eos_ids: Optional[list[int]] = None,
     ):
         self.tokenizer = tokenizer
         self.grammar_constraint = grammar_constraint
@@ -37,6 +48,9 @@ class OracleLogitsProcessor(LogitsProcessor):
         self.constrain_first = constrain_first
         self.device = device
         self.reject_patterns = reject_patterns or []
+        self.reject_callback = reject_callback
+        self.ban_accepted_samples = ban_accepted_samples
+        self.extra_eos_ids = extra_eos_ids or []
         
         self.oracle_trie = Trie()
         self.current_index: Optional[int] = None
@@ -49,7 +63,6 @@ class OracleLogitsProcessor(LogitsProcessor):
         self.generated_tokens: Optional[torch.Tensor] = None
         self.oracle_node = self.oracle_trie.root
         self.oracle_node_depth = 0
-        self.recompute_needed = False
         self.logits_process_time = 0.0
     
     def __call__(
@@ -71,18 +84,13 @@ class OracleLogitsProcessor(LogitsProcessor):
         self._set_generated_tokens(input_ids)
         is_root = len(self.generated_tokens) == 0
         
-        # Advance the parser (unless we want to sample a full incorrect sample, in level 1)
-        if self.learn_level != 1:
-            if not self.grammar_constraint.try_advance_token_ids(self.generated_tokens):
-                self._generation_failed()
+        # Grammar invalidity is never learned into the CARS trie. It should
+        # already be prevented by token masking; if we still see it, fail this
+        # internal attempt without mutating the persistent reject state.
+        if not self.grammar_constraint.try_advance_token_ids(self.generated_tokens):
+            self._grammar_failed()
 
-        # Check negative regex patterns against generated prefix
-        if self.reject_patterns and len(self.generated_tokens) > 0:
-            text = self.tokenizer.decode(self.generated_tokens.tolist(), skip_special_tokens=True)
-            for pattern in self.reject_patterns:
-                if pattern.search(text):
-                    print(f"  [regex-reject] /{pattern.pattern}/ matched at token {len(self.generated_tokens)}: ...{text[-60:]!r}")
-                    self._generation_failed()
+        self._check_reject_oracle()
 
         # Enter appropriate trie node (possibly creating it)
         if not is_root:
@@ -96,20 +104,25 @@ class OracleLogitsProcessor(LogitsProcessor):
         # If this is a new oracle node, compute its data
         if self.oracle_node.raw_logprob is None:
             self.oracle_node.raw_logprob = torch.log_softmax(scores, dim=-1).cpu()
-            self.oracle_node.log_theta = torch.zeros(1, scores.size(1))
-            
-            adjust_scores = is_root and self.constrain_first
-            if self.learn_level >= 3 or adjust_scores:
-                acceptance = self.grammar_constraint.filter_vocab()
-                xgrammar.apply_token_bitmask_inplace(self.oracle_node.log_theta, acceptance)
-                self.recompute_needed = True
-        else:
-            adjust_scores = True
-        
-        # Adjust scores using previously computed log_theta
-        if adjust_scores:
-            scores = scores.clone()
-            scores += self.oracle_node.log_theta.to(self.device, non_blocking=True)
+            self.oracle_node.grammar_log_theta = torch.zeros(1, scores.size(1))
+            self.oracle_node.reject_log_theta = torch.zeros(1, scores.size(1))
+            acceptance = self.grammar_constraint.filter_vocab()
+            xgrammar.apply_token_bitmask_inplace(
+                self.oracle_node.grammar_log_theta,
+                acceptance,
+            )
+            if self.extra_eos_ids and self.grammar_constraint.ll_matcher.is_accepting():
+                for eid in self.extra_eos_ids:
+                    if eid < self.oracle_node.grammar_log_theta.shape[1]:
+                        self.oracle_node.grammar_log_theta[0, eid] = 0.0
+
+        # Grammar masking is local token masking; adaptive CARS updates are
+        # tracked separately in reject_log_theta.
+        scores = scores.clone()
+        scores += self._combined_log_theta(self.oracle_node).to(
+            self.device,
+            non_blocking=True,
+        )
         
         self.logits_process_time += time.time() - start_time
         return scores
@@ -122,28 +135,69 @@ class OracleLogitsProcessor(LogitsProcessor):
             self.generate_start_index = input_ids.size(1)
         
         self.generated_tokens = input_ids[0, self.generate_start_index:]
-    
-    def _generation_failed(self) -> None:
-        """Handle generation failure by updating the trie."""
+
+    def _decoded_generated_text(self) -> str:
+        """Decode the current generated prefix."""
+        assert self.generated_tokens is not None
+        return self.tokenizer.decode(self.generated_tokens.tolist(), skip_special_tokens=True)
+
+    def _check_reject_oracle(self) -> None:
+        """Reject the current prefix if any learned-constraint oracle fires."""
+        if self.generated_tokens is None or len(self.generated_tokens) == 0:
+            return
+
+        text = self._decoded_generated_text()
+        for pattern in self.reject_patterns:
+            if pattern.search(text):
+                print(
+                    f"  [regex-reject] /{pattern.pattern}/ matched at token "
+                    f"{len(self.generated_tokens)}: ...{text[-60:]!r}"
+                )
+                self._reject_current_prefix()
+
+        if self.reject_callback is not None and self.reject_callback(text):
+            self._reject_current_prefix()
+
+    @staticmethod
+    def _combined_log_theta(node) -> torch.Tensor:
+        assert node.grammar_log_theta is not None
+        assert node.reject_log_theta is not None
+        return node.grammar_log_theta + node.reject_log_theta
+
+    def _ban_current_path(self) -> None:
+        """Mark the current token choice as impossible and propagate up the trie."""
+        assert self.generated_tokens is not None
         assert len(self.generated_tokens) == self.oracle_node_depth + 1
         if self.learn_level >= 1:
-            self.oracle_node.log_theta[0, self.generated_tokens[-1]] = -float('inf')
+            assert self.oracle_node.reject_log_theta is not None
+            self.oracle_node.reject_log_theta[0, self.generated_tokens[-1]] = -float("inf")
             self._recompute_in_trie()
-        
-        raise ValueError(f"Generation failed at tokens: {self.generated_tokens}")
+
+    def _reject_current_prefix(self) -> None:
+        """Reject the current prefix, optionally learning it into the trie."""
+        self._ban_current_path()
+        raise OracleRejectionError(f"Generation rejected at tokens: {self.generated_tokens}")
+
+    def _grammar_failed(self) -> None:
+        """Abort this attempt without mutating persistent CARS state."""
+        raise GrammarViolationError(
+            f"Generation violated grammar at tokens: {self.generated_tokens}"
+        )
     
     def _recompute_in_trie(self) -> None:
-        """Recompute log_theta values up the trie after a constraint violation."""
+        """Propagate updated reject mass up the trie after a rejection."""
         node = self.oracle_node
         depth = self.oracle_node_depth
         
         while depth > 0:
-            new_log_theta = torch.log(
-                torch.exp(node.raw_logprob[0] + node.log_theta[0]).sum()
+            new_log_theta = torch.logsumexp(
+                node.raw_logprob[0] + self._combined_log_theta(node)[0],
+                dim=0,
             )
             depth -= 1
             node = node.parent
-            node.log_theta[0, self.generated_tokens[depth]] = new_log_theta
+            assert node.reject_log_theta is not None
+            node.reject_log_theta[0, self.generated_tokens[depth]] = new_log_theta
     
     def generation_ended(self, input_ids: torch.LongTensor) -> torch.Tensor:
         """Finalize generation and return the log probability.
@@ -160,26 +214,23 @@ class OracleLogitsProcessor(LogitsProcessor):
         self._set_generated_tokens(input_ids)
         assert len(self.generated_tokens) == self.oracle_node_depth + 1
 
-        # Advance the parser
+        # Grammar invalidity is never learned into the persistent reject trie.
         if not self.grammar_constraint.try_advance_token_ids(self.generated_tokens):
-            self._generation_failed()
+            self._grammar_failed()
 
-        # Final check of negative patterns
-        if self.reject_patterns:
-            text = self.tokenizer.decode(self.generated_tokens.tolist(), skip_special_tokens=True)
-            for pattern in self.reject_patterns:
-                if pattern.search(text):
-                    self._generation_failed()
+        self._check_reject_oracle()
 
         # Check for proper termination
         if self.generated_tokens[-1] != self.tokenizer.eos_token_id:
             if not self.grammar_constraint.ll_matcher.is_accepting():
-                self._generation_failed()
+                self._grammar_failed()
         
-        if self.recompute_needed:
-            self._recompute_in_trie()
-        
-        return self.get_logprob()
+        raw_logprob = self.get_logprob()
+
+        if self.ban_accepted_samples:
+            self._ban_current_path()
+
+        return raw_logprob
     
     def get_logprob(self) -> torch.Tensor:
         """Calculate the total log probability of the generated sequence.
