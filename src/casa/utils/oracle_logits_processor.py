@@ -107,13 +107,17 @@ class OracleLogitsProcessor(LogitsProcessor):
             self.oracle_node.grammar_log_theta = torch.zeros(1, scores.size(1))
             self.oracle_node.reject_log_theta = torch.zeros(1, scores.size(1))
             acceptance = self.grammar_constraint.filter_vocab()
+            grammar_vocab_size = self.grammar_constraint.ll_tokenizer.vocab_size
             xgrammar.apply_token_bitmask_inplace(
                 self.oracle_node.grammar_log_theta,
                 acceptance,
+                vocab_size=grammar_vocab_size,
             )
+            if grammar_vocab_size < self.oracle_node.grammar_log_theta.shape[1]:
+                self.oracle_node.grammar_log_theta[0, grammar_vocab_size:] = float("-inf")
             if self.extra_eos_ids and self.grammar_constraint.ll_matcher.is_accepting():
                 for eid in self.extra_eos_ids:
-                    if eid < self.oracle_node.grammar_log_theta.shape[1]:
+                    if eid < grammar_vocab_size and eid < self.oracle_node.grammar_log_theta.shape[1]:
                         self.oracle_node.grammar_log_theta[0, eid] = 0.0
 
         # Grammar masking is local token masking; adaptive CARS updates are
