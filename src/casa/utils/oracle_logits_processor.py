@@ -51,6 +51,7 @@ class OracleLogitsProcessor(LogitsProcessor):
         self.reject_callback = reject_callback
         self.ban_accepted_samples = ban_accepted_samples
         self.extra_eos_ids = extra_eos_ids or []
+        self.has_grammar = grammar_constraint is not None
         
         self.oracle_trie = Trie()
         self.current_index: Optional[int] = None
@@ -58,12 +59,30 @@ class OracleLogitsProcessor(LogitsProcessor):
     
     def reset(self) -> None:
         """Reset the processor state for a new generation."""
-        self.grammar_constraint.reset()
+        if self.has_grammar:
+            self.grammar_constraint.reset()
         self.generate_start_index: Optional[int] = None
         self.generated_tokens: Optional[torch.Tensor] = None
         self.oracle_node = self.oracle_trie.root
         self.oracle_node_depth = 0
         self.logits_process_time = 0.0
+
+    def close(self) -> None:
+        """Release task-local trie and prefix-tracking state."""
+        trie = getattr(self, "oracle_trie", None)
+        if trie is not None:
+            trie.clear()
+        self.oracle_trie = None
+        self.oracle_node = None
+        self.generated_tokens = None
+        self.current_index = None
+        self.generate_start_index = None
+        self.reject_callback = None
+        self.reject_patterns = []
+        self.grammar_constraint = None
+        self.extra_eos_ids = []
+        self.has_grammar = False
+        self.oracle_node_depth = 0
     
     def __call__(
         self,
@@ -87,7 +106,7 @@ class OracleLogitsProcessor(LogitsProcessor):
         # Grammar invalidity is never learned into the CARS trie. It should
         # already be prevented by token masking; if we still see it, fail this
         # internal attempt without mutating the persistent reject state.
-        if not self.grammar_constraint.try_advance_token_ids(self.generated_tokens):
+        if self.has_grammar and not self.grammar_constraint.try_advance_token_ids(self.generated_tokens):
             self._grammar_failed()
 
         self._check_reject_oracle()
@@ -106,19 +125,20 @@ class OracleLogitsProcessor(LogitsProcessor):
             self.oracle_node.raw_logprob = torch.log_softmax(scores, dim=-1).cpu()
             self.oracle_node.grammar_log_theta = torch.zeros(1, scores.size(1))
             self.oracle_node.reject_log_theta = torch.zeros(1, scores.size(1))
-            acceptance = self.grammar_constraint.filter_vocab()
-            grammar_vocab_size = self.grammar_constraint.ll_tokenizer.vocab_size
-            xgrammar.apply_token_bitmask_inplace(
-                self.oracle_node.grammar_log_theta,
-                acceptance,
-                vocab_size=grammar_vocab_size,
-            )
-            if grammar_vocab_size < self.oracle_node.grammar_log_theta.shape[1]:
-                self.oracle_node.grammar_log_theta[0, grammar_vocab_size:] = float("-inf")
-            if self.extra_eos_ids and self.grammar_constraint.ll_matcher.is_accepting():
-                for eid in self.extra_eos_ids:
-                    if eid < grammar_vocab_size and eid < self.oracle_node.grammar_log_theta.shape[1]:
-                        self.oracle_node.grammar_log_theta[0, eid] = 0.0
+            if self.has_grammar:
+                acceptance = self.grammar_constraint.filter_vocab()
+                grammar_vocab_size = self.grammar_constraint.ll_tokenizer.vocab_size
+                xgrammar.apply_token_bitmask_inplace(
+                    self.oracle_node.grammar_log_theta,
+                    acceptance,
+                    vocab_size=grammar_vocab_size,
+                )
+                if grammar_vocab_size < self.oracle_node.grammar_log_theta.shape[1]:
+                    self.oracle_node.grammar_log_theta[0, grammar_vocab_size:] = float("-inf")
+                if self.extra_eos_ids and self.grammar_constraint.ll_matcher.is_accepting():
+                    for eid in self.extra_eos_ids:
+                        if eid < grammar_vocab_size and eid < self.oracle_node.grammar_log_theta.shape[1]:
+                            self.oracle_node.grammar_log_theta[0, eid] = 0.0
 
         # Grammar masking is local token masking; adaptive CARS updates are
         # tracked separately in reject_log_theta.
@@ -219,13 +239,13 @@ class OracleLogitsProcessor(LogitsProcessor):
         assert len(self.generated_tokens) == self.oracle_node_depth + 1
 
         # Grammar invalidity is never learned into the persistent reject trie.
-        if not self.grammar_constraint.try_advance_token_ids(self.generated_tokens):
+        if self.has_grammar and not self.grammar_constraint.try_advance_token_ids(self.generated_tokens):
             self._grammar_failed()
 
         self._check_reject_oracle()
 
         # Check for proper termination
-        if self.generated_tokens[-1] != self.tokenizer.eos_token_id:
+        if self.has_grammar and self.generated_tokens[-1] != self.tokenizer.eos_token_id:
             if not self.grammar_constraint.ll_matcher.is_accepting():
                 self._grammar_failed()
         

@@ -1,9 +1,11 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import List, Optional
+
 import torch
-from casa.llm import LLM
+
 from casa.grammar import Grammar
+from casa.llm import LLM
 
 @dataclass
 class SamplingResult:
@@ -46,12 +48,12 @@ class BaseSampler(ABC):
             grammar: Grammar instance.
             max_new_tokens: Maximum number of tokens to generate.
         """
-        
+
         if not isinstance(llm, LLM):
             raise TypeError(f"llm must be an LLM instance, got {type(llm)}")
-        if not isinstance(grammar, Grammar):
+        if grammar is not None and not isinstance(grammar, Grammar):
             raise TypeError(f"grammar must be a Grammar instance, got {type(grammar)}")
-        
+
         self.llm = llm
         self.grammar = grammar
         self.max_new_tokens = max_new_tokens

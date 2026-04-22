@@ -1,3 +1,4 @@
+import copy
 import re
 from typing import Callable, List, Optional
 
@@ -34,6 +35,8 @@ class RS(BaseSampler):
         reject_callback: Optional[Callable[[str], bool]] = None,
         ban_accepted_samples: bool = False,
         stop_strings: Optional[List[str]] = None,
+        generation_config: Optional[GenerationConfig] = None,
+        generation_tokenizer=None,
     ):
         """Initialize RS sampler.
 
@@ -54,6 +57,8 @@ class RS(BaseSampler):
         self.reject_callback = reject_callback
         self.ban_accepted_samples = ban_accepted_samples
         self.stop_strings = stop_strings
+        self.generation_config = copy.deepcopy(generation_config) if generation_config is not None else None
+        self.generation_tokenizer = generation_tokenizer
         self._prompt_signature: Optional[tuple[int, ...]] = None
         eos_token_id = getattr(self.llm.model.generation_config, "eos_token_id", None)
         if eos_token_id is None:
@@ -67,7 +72,7 @@ class RS(BaseSampler):
         ]
         self.logits_processor = OracleLogitsProcessor(
             tokenizer=self.llm.tokenizer,
-            grammar_constraint=self.grammar.recognizer,
+            grammar_constraint=self.grammar.recognizer if self.grammar is not None else None,
             device=self.llm.device,
             learn_level=self.learn_level,
             constrain_first=self.constrain_first,
@@ -77,17 +82,108 @@ class RS(BaseSampler):
             extra_eos_ids=self.extra_eos_ids,
         )
 
+    def _make_generation_config(self) -> GenerationConfig:
+        if self.generation_config is not None:
+            return copy.deepcopy(self.generation_config)
+
+        generation_config = copy.deepcopy(self.llm.model.generation_config)
+        generation_config.max_new_tokens = self.max_new_tokens
+        generation_config.num_return_sequences = 1
+        generation_config.do_sample = True
+        generation_config.pad_token_id = self.llm.tokenizer.eos_token_id
+        generation_config.return_dict_in_generate = True
+        generation_config.output_scores = True
+        generation_config.stop_strings = self.stop_strings
+        return generation_config
+
     def _filter_generated_text(self, generated_ids):
         token_ids = generated_ids[0].tolist()
         while token_ids and token_ids[-1] in self.eos_token_ids:
             token_ids.pop()
         return self.llm.tokenizer.decode(token_ids, skip_special_tokens=True)
 
+    def _trie_is_pristine(self) -> bool:
+        root = self.logits_processor.oracle_trie.root
+        return (
+            not root.children
+            and root.raw_logprob is None
+            and root.grammar_log_theta is None
+            and root.reject_log_theta is None
+        )
+
+    def _can_bypass_logits_processor(self) -> bool:
+        return (
+            self.grammar is None
+            and not self.reject_patterns
+            and self.reject_callback is None
+            and not self.ban_accepted_samples
+            and self._trie_is_pristine()
+        )
+
+    def _run_generate(
+        self,
+        prompt_ids: torch.Tensor,
+        generation_config: GenerationConfig,
+        logits_processor=None,
+    ):
+        attention_mask = torch.ones_like(prompt_ids)
+        generate_kwargs = {
+            "input_ids": prompt_ids,
+            "attention_mask": attention_mask,
+            "generation_config": generation_config,
+        }
+        if logits_processor is not None:
+            generate_kwargs["logits_processor"] = logits_processor
+        if getattr(generation_config, "stop_strings", None):
+            generate_kwargs["tokenizer"] = self.generation_tokenizer or self.llm.tokenizer
+        return self.llm.model.generate(**generate_kwargs)
+
+    def _build_sampling_result(
+        self,
+        prompt_ids: torch.Tensor,
+        output,
+        *,
+        raw_logprob: float,
+    ) -> SamplingResult:
+        output_ids = output.sequences
+        generated_ids = output_ids[:, prompt_ids.shape[1]:]
+        output_scores = torch.stack(output.scores, dim=1)
+
+        constrained_logprob = get_seq_logprob_from_scores(
+            output_scores,
+            generated_ids,
+            self.eos_token_ids,
+        ).item()
+
+        token_ids = generated_ids[0].tolist()
+        tokens = [self.llm.tokenizer.decode([tid]) for tid in token_ids]
+        text = self._filter_generated_text(generated_ids)
+
+        return SamplingResult(
+            tokens=tokens,
+            token_ids=token_ids,
+            text=text,
+            raw_logprob=raw_logprob,
+            constrained_logprob=constrained_logprob,
+            success=True,
+        )
+
     @staticmethod
     def _prompt_ids_signature(prompt_ids: torch.Tensor) -> tuple[int, ...]:
         if prompt_ids.ndim != 2 or prompt_ids.size(0) != 1:
             raise ValueError("prompt_ids must have shape (1, sequence_length)")
         return tuple(prompt_ids.detach().cpu().reshape(-1).tolist())
+
+    def close(self) -> None:
+        logits_processor = getattr(self, "logits_processor", None)
+        self.logits_processor = None
+        if logits_processor is not None and hasattr(logits_processor, "close"):
+            logits_processor.close()
+        self.reject_callback = None
+        self.reject_patterns = []
+        self._prompt_signature = None
+        self.generation_config = None
+        self.generation_tokenizer = None
 
     def _bind_prompt(self, prompt_ids: torch.Tensor) -> None:
         signature = self._prompt_ids_signature(prompt_ids)
@@ -165,57 +261,35 @@ class RS(BaseSampler):
 
     def _generate_one(self, prompt_ids: torch.Tensor) -> SamplingResult:
         """Generate a single sample."""
-        generation_config = GenerationConfig(
-            max_new_tokens=self.max_new_tokens,
-            num_return_sequences=1,
-            do_sample=True,
-            eos_token_id=self.eos_token_ids,
-            pad_token_id=self.llm.tokenizer.eos_token_id,
-            return_dict_in_generate=True,
-            output_scores=True,
-            top_k=None,
-            stop_strings=self.stop_strings,
-        )
+        generation_config = self._make_generation_config()
+        if self._can_bypass_logits_processor():
+            output = self._run_generate(prompt_ids, generation_config)
+            raw_logprob = get_seq_logprob_from_scores(
+                torch.stack(output.scores, dim=1),
+                output.sequences[:, prompt_ids.shape[1]:],
+                self.eos_token_ids,
+            ).item()
+            return self._build_sampling_result(
+                prompt_ids,
+                output,
+                raw_logprob=raw_logprob,
+            )
 
         self.logits_processor.reset()
         logits_processor_list = LogitsProcessorList([
             self.logits_processor,
             InfNanRemoveLogitsProcessor(),
         ])
-
-        attention_mask = torch.ones_like(prompt_ids)
-
-        output = self.llm.model.generate(
+        output = self._run_generate(
             prompt_ids,
-            attention_mask=attention_mask,
-            generation_config=generation_config,
-            tokenizer=self.llm.tokenizer,
+            generation_config,
             logits_processor=logits_processor_list,
         )
-
-        output_ids = output.sequences
-        raw_logprob = self.logits_processor.generation_ended(output_ids)
-
-        generated_ids = output_ids[:, prompt_ids.shape[1]:]
-        output_scores = torch.stack(output.scores, dim=1)
-
-        constrained_logprob = get_seq_logprob_from_scores(
-            output_scores,
-            generated_ids,
-            self.eos_token_ids,
-        ).item()
-
-        token_ids = generated_ids[0].tolist()
-        tokens = [self.llm.tokenizer.decode([tid]) for tid in token_ids]
-        text = self._filter_generated_text(generated_ids)
-
-        return SamplingResult(
-            tokens=tokens,
-            token_ids=token_ids,
-            text=text,
+        raw_logprob = self.logits_processor.generation_ended(output.sequences)
+        return self._build_sampling_result(
+            prompt_ids,
+            output,
             raw_logprob=raw_logprob,
-            constrained_logprob=constrained_logprob,
-            success=True,
         )
 
 
@@ -232,6 +306,8 @@ class ARS(RS):
         reject_callback: Optional[Callable[[str], bool]] = None,
         ban_accepted_samples: bool = False,
         stop_strings: Optional[List[str]] = None,
+        generation_config: Optional[GenerationConfig] = None,
+        generation_tokenizer=None,
     ):
         super().__init__(
             llm,
@@ -242,6 +318,8 @@ class ARS(RS):
             reject_callback,
             ban_accepted_samples,
             stop_strings,
+            generation_config,
+            generation_tokenizer,
         )
         self.learn_level = 2
         self.logits_processor.learn_level = self.learn_level
@@ -260,6 +338,8 @@ class RSFT(RS):
         reject_callback: Optional[Callable[[str], bool]] = None,
         ban_accepted_samples: bool = False,
         stop_strings: Optional[List[str]] = None,
+        generation_config: Optional[GenerationConfig] = None,
+        generation_tokenizer=None,
     ):
         super().__init__(
             llm,
@@ -270,6 +350,8 @@ class RSFT(RS):
             reject_callback,
             ban_accepted_samples,
             stop_strings,
+            generation_config,
+            generation_tokenizer,
         )
         self.learn_level = 0
         self.constrain_first = True
@@ -290,6 +372,8 @@ class CARS(RS):
         reject_callback: Optional[Callable[[str], bool]] = None,
         ban_accepted_samples: bool = False,
         stop_strings: Optional[List[str]] = None,
+        generation_config: Optional[GenerationConfig] = None,
+        generation_tokenizer=None,
     ):
         super().__init__(
             llm,
@@ -300,6 +384,8 @@ class CARS(RS):
             reject_callback,
             ban_accepted_samples,
             stop_strings,
+            generation_config,
+            generation_tokenizer,
         )
         self.learn_level = 3
         self.constrain_first = True

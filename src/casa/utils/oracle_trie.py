@@ -19,6 +19,11 @@ class TrieNode:
         self.raw_logprob: Optional[torch.Tensor] = None
         self.grammar_log_theta: Optional[torch.Tensor] = None
         self.reject_log_theta: Optional[torch.Tensor] = None
+
+    def clear_payload(self) -> None:
+        self.raw_logprob = None
+        self.grammar_log_theta = None
+        self.reject_log_theta = None
     
     def create_child(self, token_id: int) -> 'TrieNode':
         """Create a child node for the given token ID.
@@ -41,4 +46,14 @@ class Trie:
     """Trie structure for efficient oracle-based sampling."""
     
     def __init__(self):
+        self.root = TrieNode()
+
+    def clear(self) -> None:
+        nodes = [self.root]
+        while nodes:
+            node = nodes.pop()
+            nodes.extend(node.children.values())
+            node.clear_payload()
+            node.children.clear()
+            node.parent = None
         self.root = TrieNode()
